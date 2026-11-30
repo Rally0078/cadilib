@@ -129,14 +129,16 @@ def compute_kvector(df: pl.DataFrame, freq_list, sort_by_freq=False, points_thre
 
     # Inject calculations as columns horizontally
     # xpha data is horizontally joined or combined directly for calculations
-    working_df = pl.DataFrame({
-        "datetime": df_filtered["datetime"],
-        "freq": df_filtered["freq (Hz)"],
-        "height": df_filtered["height (km)"],
-        "dopplershift": df_filtered["dopplershift"],
-        "x1": xpha["x1"],
-        "x2": xpha["x2"],
-    }).with_columns([
+    # Use .select() instead of pl.DataFrame({...}) to preserve the datetime timezone metadata
+    working_df = df_filtered.select([
+        pl.col("datetime"),
+        pl.col("freq (Hz)").alias("freq"),
+        pl.col("height (km)").alias("height"),
+        pl.col("dopplershift"),
+    ]).with_columns([
+        pl.Series("x1", xpha["x1"]),
+        pl.Series("x2", xpha["x2"]),
+    ]).with_columns([
         pl.col("freq").replace(freq_to_kmag_map).alias("k_mag_val"),
         pl.col("freq").replace(freq_to_kd_ew_map).alias("kd_ew_val"),
         pl.col("freq").replace(freq_to_kd_ns_map).alias("kd_ns_val"),
@@ -195,48 +197,43 @@ def compute_vel(df: pl.DataFrame, freq_list, points_thres=5, site: str = 'TIR'):
     )
     
     if k_out.is_empty():
-        return pl.DataFrame(schema={"datetime": pl.Datetime, "freq (Hz)": pl.Float64, 
-                                    "vx": pl.Float64, "vy": pl.Float64, "vz": pl.Float64, 
+        # Preserve the timezone from the input df's datetime column in the empty schema
+        datetime_dtype = df.schema["datetime"] if "datetime" in df.schema else pl.Datetime
+        return pl.DataFrame(schema={"datetime": datetime_dtype, "freq (Hz)": pl.Float64,
+                                    "vx": pl.Float64, "vy": pl.Float64, "vz": pl.Float64,
                                     "n_points": pl.Int64}), pl.Series(), pl.Series(), pl.Series(), pl.DataFrame(), pl.DataFrame()
 
     # Pack the pieces together to perform a grouped pseudo-inverse calculation
-    calc_df = pl.DataFrame({
-        "datetime": k_out["datetime"],
-        "freq": output_freqs,
-        "kx": k_out["kx"],
-        "ky": k_out["ky"],
-        "kz": k_out["kz"],
-        "dop": output_dops
-    })
-
-    # Schema for the group-by aggregation operation
-    output_schema = {
-        "datetime": k_out["datetime"].dtype,
-        "freq (Hz)": pl.Float64,
-        "vx": pl.Float64,
-        "vy": pl.Float64,
-        "vz": pl.Float64,
-        "n_points": pl.Int64
-    }
+    calc_df = k_out.select([
+        pl.col("datetime"),
+        pl.col("kx"),
+        pl.col("ky"),
+        pl.col("kz"),
+    ]).with_columns([
+        pl.Series("freq", output_freqs),
+        pl.Series("dop", output_dops),
+    ])
 
     # Custom function applied over each frequency group
     def group_pinv(group: pl.DataFrame) -> pl.DataFrame:
         freq_val = group["freq"][0]
-        datetime_val = group["datetime"][0]
+        datetime_series = group["datetime"].head(1)
         y = group["dop"].to_numpy()
         karray = group.select(["kx", "ky", "kz"]).to_numpy()
-        
+
         # v = pinv(K / pi) @ y
         v = np.linalg.pinv(karray / np.pi) @ y
-        
-        return pl.DataFrame({
-            "datetime": [datetime_val],
-            "freq (Hz)": [freq_val],
-            "vx": [v[0]],
-            "vy": [v[1]],
-            "vz": [v[2]],
-            "n_points": [len(y)]
-        }, schema=output_schema)
+
+        return pl.concat([
+            datetime_series.to_frame("datetime"),
+            pl.DataFrame({
+                "freq (Hz)": [freq_val],
+                "vx": [v[0]],
+                "vy": [v[1]],
+                "vz": [v[2]],
+                "n_points": [len(y)],
+            }),
+        ], how="horizontal")
 
     df_output = calc_df.group_by("freq").map_groups(group_pinv).sort("freq (Hz)")
     return df_output, output_freqs, output_heights, output_dops, output_signals, output_xpow

@@ -226,7 +226,7 @@ def compute_vel(df, freq_list, points_thres=5, site='TIR'):
                 "vy": v[1],
                 "vz": v[2],
                 "n_points": len(y_df)
-            }, index=np.unique(df.index))])
+            }, index=df.index.unique())])
     return df_output, output_freqs, output_heights, output_dops, output_signals, output_xpow
 
 def compute_xy(df, freq_list, sort_by_freq=False, points_thres=5, site='TIR'):
