@@ -26,11 +26,13 @@ def compute_xpha_full(df: pl.DataFrame, freq_list, site: str = 'TIR'):
         PH4_corr = site_info.ph_corr[1] * np.pi / 180
         site_sep_ew = site_info.site_separation[0]
         site_sep_ns = site_info.site_separation[1]
+        polarity = site_info.polarity
     else:
         PH2_corr = 0
         PH4_corr = 0
         site_sep_ew = 30.1
         site_sep_ns = 30.1
+        polarity = [1, -1, 1, -1]
     
     # Pairwise definitions: (ant0_re, ant0_im, ant1_re, ant1_im)
     pairs = {
@@ -41,19 +43,20 @@ def compute_xpha_full(df: pl.DataFrame, freq_list, site: str = 'TIR'):
     xpow_exprs = {}
     xpha_exprs = {}
     
-    for name, (a0_re, a0_im, a1_re, a1_im, corr) in pairs.items():
+    for idx, (name, (a0_re, a0_im, a1_re, a1_im, corr)) in enumerate(pairs.items()):
     # Cast to float64 first to match np.float64 precision behavior
-        a0_re_f = pl.col(a0_re).cast(pl.Float64)
-        a0_im_f = pl.col(a0_im).cast(pl.Float64)
-        a1_re_f = pl.col(a1_re).cast(pl.Float64)
-        a1_im_f = pl.col(a1_im).cast(pl.Float64)
+        a0_re_f = polarity[2*idx] * pl.col(a0_re).cast(pl.Float64)
+        a0_im_f = polarity[2*idx] * pl.col(a0_im).cast(pl.Float64)
+        a1_re_f = polarity[2*idx+1] * pl.col(a1_re).cast(pl.Float64)
+        a1_im_f = polarity[2*idx+1] * pl.col(a1_im).cast(pl.Float64)
 
-        s_real = -(a0_re_f * a1_re_f + a0_im_f * a1_im_f)
-        s_imag = a0_re_f * a1_im_f - a0_im_f * a1_re_f
+        # Multiply by complex conjugate of 2nd rcv in pair
+        s_real = a0_re_f * a1_re_f + a0_im_f * a1_im_f
+        s_imag =  -a0_re_f * a1_im_f + a0_im_f * a1_re_f
 
-        xpow_exprs[name] = (s_real.pow(2) + s_imag.pow(2)).cast(pl.Float32)
+        xpow_exprs[name] = (s_real.pow(2) + s_imag.pow(2)).sqrt()
 
-        angle_expr = pl.arctan2(s_imag, s_real) + corr
+        angle_expr = pl.arctan2(s_imag, s_real) - corr
 
         angle_expr = (
             pl.when(angle_expr > np.pi)
@@ -126,14 +129,16 @@ def compute_kvector(df: pl.DataFrame, freq_list, sort_by_freq=False, points_thre
 
     # Inject calculations as columns horizontally
     # xpha data is horizontally joined or combined directly for calculations
-    working_df = pl.DataFrame({
-        "datetime": df_filtered["datetime"],
-        "freq": df_filtered["freq (Hz)"],
-        "height": df_filtered["height (km)"],
-        "dopplershift": df_filtered["dopplershift"],
-        "x1": xpha["x1"],
-        "x2": xpha["x2"],
-    }).with_columns([
+    # Use .select() instead of pl.DataFrame({...}) to preserve the datetime timezone metadata
+    working_df = df_filtered.select([
+        pl.col("datetime"),
+        pl.col("freq (Hz)").alias("freq"),
+        pl.col("height (km)").alias("height"),
+        pl.col("dopplershift"),
+    ]).with_columns([
+        pl.Series("x1", xpha["x1"]),
+        pl.Series("x2", xpha["x2"]),
+    ]).with_columns([
         pl.col("freq").replace(freq_to_kmag_map).alias("k_mag_val"),
         pl.col("freq").replace(freq_to_kd_ew_map).alias("kd_ew_val"),
         pl.col("freq").replace(freq_to_kd_ns_map).alias("kd_ns_val"),
@@ -187,50 +192,51 @@ def compute_kvector(df: pl.DataFrame, freq_list, sort_by_freq=False, points_thre
 
 def compute_vel(df: pl.DataFrame, freq_list, points_thres=5, site: str = 'TIR'):
     # Call the Polars implementation of compute_kvector
-    k_out, output_freqs, _, output_dops, _, _ = compute_kvector(
+    k_out, output_freqs, output_heights, output_dops, output_signals, output_xpow = compute_kvector(
         df, freq_list, sort_by_freq=True, points_thres=points_thres, site=site
     )
     
     if k_out.is_empty():
-        return pl.DataFrame(schema={"freq (Hz)": pl.Float64, "vx": pl.Float64, "vy": pl.Float64, "vz": pl.Float64, "n_points": pl.Int64})
+        # Preserve the timezone from the input df's datetime column in the empty schema
+        datetime_dtype = df.schema["datetime"] if "datetime" in df.schema else pl.Datetime
+        return pl.DataFrame(schema={"datetime": datetime_dtype, "freq (Hz)": pl.Float64,
+                                    "vx": pl.Float64, "vy": pl.Float64, "vz": pl.Float64,
+                                    "n_points": pl.Int64}), pl.Series(), pl.Series(), pl.Series(), pl.DataFrame(), pl.DataFrame()
 
     # Pack the pieces together to perform a grouped pseudo-inverse calculation
-    calc_df = pl.DataFrame({
-        "freq": output_freqs,
-        "kx": k_out["kx"],
-        "ky": k_out["ky"],
-        "kz": k_out["kz"],
-        "dop": output_dops
-    })
-
-    # Schema for the group-by aggregation operation
-    output_schema = {
-        "freq (Hz)": pl.Float64,
-        "vx": pl.Float64,
-        "vy": pl.Float64,
-        "vz": pl.Float64,
-        "n_points": pl.Int64
-    }
+    calc_df = k_out.select([
+        pl.col("datetime"),
+        pl.col("kx"),
+        pl.col("ky"),
+        pl.col("kz"),
+    ]).with_columns([
+        pl.Series("freq", output_freqs),
+        pl.Series("dop", output_dops),
+    ])
 
     # Custom function applied over each frequency group
     def group_pinv(group: pl.DataFrame) -> pl.DataFrame:
         freq_val = group["freq"][0]
+        datetime_series = group["datetime"].head(1)
         y = group["dop"].to_numpy()
         karray = group.select(["kx", "ky", "kz"]).to_numpy()
-        
+
         # v = pinv(K / pi) @ y
         v = np.linalg.pinv(karray / np.pi) @ y
-        
-        return pl.DataFrame({
-            "freq (Hz)": [freq_val],
-            "vx": [v[0]],
-            "vy": [v[1]],
-            "vz": [v[2]],
-            "n_points": [len(y)]
-        }, schema=output_schema)
+
+        return pl.concat([
+            datetime_series.to_frame("datetime"),
+            pl.DataFrame({
+                "freq (Hz)": [freq_val],
+                "vx": [v[0]],
+                "vy": [v[1]],
+                "vz": [v[2]],
+                "n_points": [len(y)],
+            }),
+        ], how="horizontal")
 
     df_output = calc_df.group_by("freq").map_groups(group_pinv).sort("freq (Hz)")
-    return df_output
+    return df_output, output_freqs, output_heights, output_dops, output_signals, output_xpow
 
 
 def compute_xy(df: pl.DataFrame, freq_list, sort_by_freq=False, points_thres=5, site: str = 'TIR'):

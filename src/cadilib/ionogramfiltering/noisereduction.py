@@ -1,12 +1,13 @@
 import numpy as np
 from scipy.stats import describe, mode
 from scipy import ndimage
-from scipy.fft import fft2, ifft2
-from scipy.signal import savgol_filter,argrelextrema
-from skimage import measure, filters
 from scipy.interpolate import CubicSpline
+from skimage import measure
 from typing import Literal
 import polars as pl
+import pandas as pd
+from typing import TYPE_CHECKING
+    
 
 def calculate_pixbins(freqs, heights):
     pixel_counts = []
@@ -80,12 +81,111 @@ def freq_filter(freqs, heights):
     _, new_medians, new_freqs_flayer = calculate_pixbins(freqs_filtered, heights_filtered)
     return noise_idx, new_freqs_flayer, new_medians
 
-def o_x_separation(freq_selection, height_selection, dop_selection, sensors_selection, 
-                   mode: Literal['O','X']='O', phchoice: Literal['14','23']='14', site: str = 'TIR',
-                   dt_series: pl.Series | None = None):
+def o_x_separation_df(df: pd.DataFrame | pl.DataFrame, 
+                      mode: Literal['O','X']='O', phchoice: Literal['14', '23', '13', '24']='14', site: str = 'TIR') -> pd.DataFrame | pl.DataFrame:
     """
         Separate O and X mode based on phase difference of orthogonal receivers of the CADI system.
         Note that the sign convention(polarity) must be correct, as well as the phase calibration of the system.
+    """
+    freq = df['freq (Hz)']
+    height = df['height (km)']
+    dops = df['dopplershift']
+    rcv_names = []
+    for i in range(8):
+        signals_idx = i//2
+        if i%2 == 0:
+            rcv_names.append(f"sensor{signals_idx+1} real")
+        else:
+            rcv_names.append(f"sensor{signals_idx+1} imag")
+    try:
+        signals = df[rcv_names].to_numpy()
+    except Exception as e:
+        raise ValueError("DataFrame must consist of four receivers") from e
+
+    if isinstance(df, pd.DataFrame):
+        freq_o, height_o, dop_o, signals_o = o_x_separation(
+            freq, height, dops, signals, mode=mode, phchoice=phchoice, site=site
+        )
+        out_data = {
+            'freq (Hz)': freq_o,
+            'height (km)': height_o,
+            'dopplershift': dop_o,
+        }
+        for idx, col in enumerate(rcv_names):
+            out_data[col] = signals_o[:, idx]
+        return pd.DataFrame(out_data, index=freq_o.index)
+    elif isinstance(df, pl.DataFrame):
+        dt_series = df['datetime']
+        dt_o, freq_o, height_o, dop_o, signals_o = o_x_separation(
+            freq, height, dops, signals, mode=mode, phchoice=phchoice, site=site, dt_series=dt_series
+        )
+        out_data = {
+            'datetime': dt_o,
+            'freq (Hz)': freq_o,
+            'height (km)': height_o,
+            'dopplershift': dop_o,
+        }
+        for idx, col in enumerate(rcv_names):
+            out_data[col] = signals_o[:, idx]
+        return pl.DataFrame(out_data)
+    else:
+        raise TypeError("df must be a pandas or polars DataFrame")
+
+def o_x_separation(
+    freq_selection: np.ndarray | pd.Series | pl.Series,
+    height_selection: np.ndarray | pd.Series | pl.Series,
+    dop_selection: np.ndarray | pd.Series | pl.Series,
+    sensors_selection: np.ndarray,
+    mode: Literal['O', 'X'] = 'O',
+    phchoice: Literal['14', '23', '13', '24'] = '14',
+    site: str = 'TIR',
+    dt_series: pl.Series | None = None,
+) -> (
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    | tuple[pd.Series, pd.Series, pd.Series, np.ndarray]
+    | tuple[pl.Series, pl.Series, pl.Series, pl.Series, np.ndarray]
+):
+    """
+    Separate O and X mode echoes based on the phase difference of orthogonal CADI receivers.
+
+    Applies site-specific polarity and phase calibration from ``SiteInfo`` before computing
+    the phase difference. Note that the O and X modes may be flipped if the polarity
+    information in ``SiteInfo`` is incorrect or if receiver antenna orientations are not
+    aligned in the expected directions.
+
+    Parameters
+    ----------
+    freq_selection : np.ndarray | pd.Series | pl.Series
+        Frequency values for each echo.
+    height_selection : np.ndarray | pd.Series | pl.Series
+        Virtual height values for each echo.
+    dop_selection : np.ndarray | pd.Series | pl.Series
+        Doppler shift values for each echo.
+    sensors_selection : np.ndarray
+        2D array of shape ``(N, 8)`` containing real/imaginary components for four receivers.
+    mode : Literal['O', 'X'], optional
+        Polarization mode to extract (default is ``'O'``).
+    phchoice : Literal['14', '23', '13', '24'], optional
+        Receiver pair used to compute phase difference (default is ``'14'``).
+    site : str, optional
+        Site code for loading phase calibration and polarity from ``SiteInfo`` (default is ``'TIR'``).
+    dt_series : pl.Series | None, optional
+        Datetime series required when inputs are ``pl.Series`` (default is ``None``).
+
+    Returns
+    -------
+    tuple
+        - For ``np.ndarray`` inputs: ``(freq, height, doppler, sensors)`` filtered arrays.
+        - For ``pd.Series`` inputs: ``(freq, height, doppler, sensors)`` with filtered ``pd.Series``
+          (preserving the index, e.g., datetime index) and filtered ``np.ndarray`` sensors.
+        - For ``pl.Series`` inputs: ``(dt_series, freq, height, doppler, sensors)`` with filtered
+          ``pl.Series`` and filtered ``np.ndarray`` sensors.
+
+    Raises
+    ------
+    ValueError
+        If ``dt_series`` is ``None`` for ``pl.Series`` inputs, or if ``mode`` or ``phchoice``
+        is invalid.
     """
     if isinstance(freq_selection, pl.Series) and dt_series is None:
         raise ValueError("dt_series must be provided when freq_selection is a polars Series")
@@ -122,12 +222,12 @@ def o_x_separation(freq_selection, height_selection, dop_selection, sensors_sele
     phdiff[phdiff < np.pi] += 2*np.pi
     phdiff[phdiff > np.pi] -= 2*np.pi
     if mode == 'O':
-        if isinstance(freq_selection, np.ndarray):
+        if isinstance(freq_selection, (np.ndarray, pd.Series)):
             return freq_selection[phdiff > 0], height_selection[phdiff > 0], dop_selection[phdiff > 0], sensors_selection[phdiff > 0]
         elif isinstance(freq_selection, pl.Series):
             return dt_series.filter(phdiff > 0), freq_selection.filter(phdiff > 0), height_selection.filter(phdiff > 0), dop_selection.filter(phdiff > 0), sensors_selection[phdiff > 0]
     else:
-        if isinstance(freq_selection, np.ndarray):
+        if isinstance(freq_selection, (np.ndarray, pd.Series)):
             return freq_selection[phdiff < 0], height_selection[phdiff < 0], dop_selection[phdiff < 0], sensors_selection[phdiff < 0]
         elif isinstance(freq_selection, pl.Series):
             return dt_series.filter(phdiff < 0), freq_selection.filter(phdiff < 0), height_selection.filter(phdiff < 0), dop_selection.filter(phdiff < 0), sensors_selection[phdiff < 0]

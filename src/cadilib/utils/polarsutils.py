@@ -11,20 +11,20 @@ class PolarsUtils:
         pass
     
     @staticmethod
-    def create_polars_from_arrays(data: CADIdata | SameerData, radar_type='cadi') -> pl.DataFrame | Tuple[pl.DataFrame, pl.DataFrame]:
+    def create_polars_from_arrays(data: CADIdata | CADIdata_rs | SameerData, radar_type='cadi') -> pl.DataFrame | Tuple[pl.DataFrame, pl.DataFrame]:
         """
             Creates a polars dataframe from the given input.
 
             Parameters
             ----------
-            data: `CADIdata` or `SameerData`
-                Contains the raw data from either of the two radars
+            data: `CADIdata`, `CADIdata_rs`, or `SameerData`
+                Contains the raw data from the radars
             radar_type: `str`
                 Contains the radar type. This is either `cadi` or `sameer`. In the case of SAMEER data, the output is in amplitude-phase format instead of I/Q.
 
             Returns
             -------
-            df : `polars.DataFrame` (for `SameerData`) or `Tuple[pl.DataFrame, pl.DataFrame]` (for `CADIdata`)
+            df : `polars.DataFrame` (for `SameerData`) or `Tuple[pl.DataFrame, pl.DataFrame]` (for `CADIdata` or `CADIdata_rs`)
                 DataFrame containing all the IQ, frequency, and height data indexed by the timestamp from metadata.
                 If `CADIdata` is used, the optional 2nd dataframe contains frequency bin data.
 
@@ -43,7 +43,7 @@ class PolarsUtils:
         return time_series.repeat_by(counts).explode(empty_as_null=False)
     
     @staticmethod
-    def _get_single_dataframe(data: CADIdata | SameerData, radar_type='cadi') -> pl.DataFrame | Tuple[pl.DataFrame, pl.DataFrame]:
+    def _get_single_dataframe(data: CADIdata | CADIdata_rs | SameerData, radar_type='cadi') -> pl.DataFrame | Tuple[pl.DataFrame, pl.DataFrame]:
         column_names = ['freq (Hz)', 'height (km)', 'dopplershift']
 
         if radar_type.lower() == 'cadi' and isinstance(data, (CADIdata, CADIdata_rs)):
