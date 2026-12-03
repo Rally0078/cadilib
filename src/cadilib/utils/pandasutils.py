@@ -12,20 +12,20 @@ class PandasUtils:
         pass
     
     @staticmethod
-    def create_pandas_from_arrays(data: CADIdata | SameerData, radar_type='cadi') -> pd.DataFrame | Tuple[pd.DataFrame, pd.DataFrame]:
+    def create_pandas_from_arrays(data: CADIdata | CADIdata_rs | SameerData, radar_type='cadi') -> pd.DataFrame | Tuple[pd.DataFrame, pd.DataFrame]:
         """
             Creates a pandas dataframe from the given input.
 
             Parameters
             ----------
-            data: `CADIdata` or `SameerData`
-                Contains the raw data from either of the two radars
+            data: `CADIdata`, `CADIdata_rs`, or `SameerData`
+                Contains the raw data from the radars
             radar_type: `str`
                 Contains the radar type. This is either `cadi` or `sameer`. In the case of SAMEER data, the output is in amplitude-phase format instead of I/Q.
 
             Returns
             -------
-            df : `pandas.DataFrame` (for `SameerData`) or `Tuple[pd.DataFrame, pd.DataFrame]` (for `CADIdata`)
+            df : `pandas.DataFrame` (for `SameerData`) or `Tuple[pd.DataFrame, pd.DataFrame]` (for `CADIdata` and `CADIdata_rs`)
                 DataFrame containing all the IQ, frequency, and height data indexed by the timestamp from metadata.
                 If `CADIdata` is used, the optional 2nd dataframe contains frequency bin data.
 
@@ -44,7 +44,7 @@ class PandasUtils:
         return time_index.repeat(counts)
     
     @staticmethod
-    def _get_single_dataframe(data: CADIdata | SameerData, radar_type='cadi') -> pd.DataFrame | Tuple[pd.DataFrame, pd.DataFrame]:
+    def _get_single_dataframe(data: CADIdata | CADIdata_rs | SameerData, radar_type='cadi') -> pd.DataFrame | Tuple[pd.DataFrame, pd.DataFrame]:
         column_names = ['freq (Hz)', 'height (km)', 'dopplershift']
 
         if radar_type.lower() == 'cadi' and isinstance(data, (CADIdata, CADIdata_rs)):
